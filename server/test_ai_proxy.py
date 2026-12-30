@@ -180,7 +180,8 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(self.post(['chat'])[0], 400)
         self.assertEqual(self.calls, [])
 
-    def test_each_ai_entry_requires_a_personal_key(self):
+    @patch.dict(os.environ, {'DEEPSEEK_API_KEY': ''})
+    def test_each_ai_entry_requires_a_personal_key_without_shared_ai(self):
         for path, body in (
             ('/api/ai', {'task': 'chat', 'message': 'x'}),
             ('/api/ai', {'task': 'verify'}),
@@ -268,7 +269,11 @@ class ProxyTests(unittest.TestCase):
     def test_map_key_stops_at_the_limit_and_never_shares_secrets(self):
         ai_proxy.budget = budget(map=(1, 10, 10))
         text = self.get_status()
-        self.assertEqual(json.loads(text), {'mapKey': 'map-key', 'places': True, 'transitous': True})
+        status = json.loads(text)
+        shared = status.pop('sharedAI')
+        self.assertEqual(set(shared), {'limitCny', 'remainingCny', 'siteAvailable'})
+        self.assertLessEqual(shared['remainingCny'], shared['limitCny'])
+        self.assertEqual(status, {'mapKey': 'map-key', 'places': True, 'transitous': True})
         self.assertNotIn(SITE_SECRET, text)
         self.assertNotIn('places-key', text)
         self.assertEqual(json.loads(self.get_status())['mapKey'], None)

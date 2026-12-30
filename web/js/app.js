@@ -6,7 +6,7 @@ import { meters,
 } from './transit.js?v=dev';
 import { fetchETA, liveArrivalCache, routeArrivals } from './eta.js?v=dev';
 import { toSimplified } from './hans.js?v=dev';
-import { AI_PROVIDERS, chatMessage, personalAI, verifyAIKey, isCurrentLocation, normalizedOrigin, parseFollowUp, parseSearch, parseWish, searchMessage } from './ai.js?v=dev';
+import { AI_PROVIDERS, chatMessage, personalAI, sharedAI, verifyAIKey, isCurrentLocation, normalizedOrigin, parseFollowUp, parseSearch, parseWish, searchMessage } from './ai.js?v=dev';
 import { HONG_KONG, cleanArea, exploreDestination, exploreWebSearchURL, googlePlaceLocation, googleSearch, googleSuggest, googleWalk, governmentSearch, inHongKong, insideArea, isNearby, knownShape, knownWalk, knownWalkTime, loadShape, lookupPlace, mergeShops, mergeSuggestions, photonSearch, withinArea } from './places.js?v=dev';
 
 import { googleJourneys, requestGoogleTransit } from './google-transit.js?v=dev';
@@ -73,7 +73,7 @@ const state = {
   eduhkShuttle: store.get('eduhkShuttle', false) === true,
   shuttleOnly: false,
   fareProfile: Object.hasOwn(FARE_PROFILES, savedFareProfile) ? savedFareProfile : 'adult',
-  aiConfig: savedAIConfig(), aiKeyRejected: false,
+  aiConfig: savedAIConfig(), sharedAI: null, aiKeyRejected: false,
   from: null, to: null, journeys: [], candidates: [], allowLongWalk: false, onMap: null, pickedJourney: false, expanded: null, explanation: null, aiNotice: null, lastChat: null,
   discovery: null, explore: null,
   stopQuery: '', stopPlace: null, stops: [], stopMode: 'all', stopRadius: 500, stopBusy: false, stopError: null, stopOpen: null, stopVisit: null,
@@ -123,12 +123,42 @@ function client() {
   const config = state.aiConfig;
   return config ? personalAI(config, recordAICost, () => {
     if (state.aiConfig === config) setAIConfig(null, true);
-  }) : null;
+  }) : state.sharedAI && sharedAI(updateSharedAI);
+}
+
+const aiEnabled = () => Boolean(state.aiConfig || state.sharedAI);
+
+function updateSharedAI(usage) {
+  const changed = Boolean(state.sharedAI) !== Boolean(usage);
+  state.sharedAI = usage;
+  if (changed) renderTab();
+  else renderSharedAIQuota();
+}
+
+function sharedAIQuotaText() {
+  const quota = state.sharedAI;
+  if (!quota) return '';
+  if (!quota.siteAvailable) return t('全站額度已用完', 'Site allowance used up');
+  return `¥${quota.remainingCny.toFixed(4)} / ¥${quota.limitCny.toFixed(2)}`;
+}
+
+function renderSharedAIQuota() {
+  const amount = $('ai-shared-quota');
+  if (amount) amount.textContent = sharedAIQuotaText();
+}
+
+async function refreshSharedAI() {
+  try {
+    const response = await fetch('api/ai/usage', { signal: AbortSignal.timeout(3000) });
+    if (response.ok) updateSharedAI((await response.json()).sharedAI);
+  } catch { /* Keep the last quota while offline. */ }
 }
 
 const enableAIHint = () => t('在「設定 → AI API」選擇平台並輸入 API Key 後啟用。', 'Choose a provider and enter an API key in Settings → AI API to enable AI.');
 
-function aiErrorMessage(status) {
+function aiErrorMessage(status, code) {
+  if (code === 'shared_daily_limit') return t('共用 AI 今日額度不足，香港時間午夜重置。', 'Your shared AI allowance is too low for this request. It resets at midnight Hong Kong time.');
+  if (code === 'shared_site_limit') return t('全站共用 AI 今日額度不足，香港時間午夜重置。', 'The site’s shared AI allowance is too low for this request. It resets at midnight Hong Kong time.');
   if (status === 400) return t('請確認介面格式、模型名稱和公開 HTTPS 地址。', 'Check the API format, model name and public HTTPS address.');
   if (status === 401) return t('平台拒絕了 API Key，請檢查 Key 及其權限。', 'The provider rejected the API key. Check the key and its permissions.');
   if (status === 402) return t('AI 平台帳戶餘額不足。', 'Your provider balance is insufficient.');
@@ -920,6 +950,7 @@ async function checkServer() {
     if (response.ok) shared = await response.json();
   } catch { /* The page works without it. */ }
   state.transitous = shared?.transitous === true;
+  updateSharedAI(shared?.sharedAI ?? null);
   spareEmbedKey = shared?.embedKey ?? null;
   if (shared?.mapKey) useGoogleMap(shared);
   else useFreeMap();
@@ -1120,7 +1151,7 @@ async function runPlan(request) {
       intent = reply.trip ?? null;
     } catch (error) {
       if (stale() || key !== state.aiConfig) return;
-      state.aiNotice = aiErrorMessage(error.status);
+      state.aiNotice = aiErrorMessage(error.status, error.code);
     }
   }
   if (stale()) return;
@@ -1952,7 +1983,7 @@ const Recognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
 let recognition = null;
 
 function toggleSpeech() {
-  if (!state.aiConfig) return;
+  if (!aiEnabled()) return;
   if (recognition) return recognition.stop();
   recognition = new Recognition();
   recognition.lang = state.speechLang;
@@ -1998,7 +2029,7 @@ function renderChatControls() {
 const syncComposer = () => $('composer')?.classList.toggle('typing', !!state.chat.trim());
 
 function chatPrompt() {
-  if (!state.aiConfig) return t('AI 尚未啟用', 'AI is disabled');
+  if (!aiEnabled()) return t('AI 尚未啟用', 'AI is disabled');
   if (state.listening) return t('正在聆聽…', 'Listening…');
   if (state.discovery?.stage === 'asking') return t('輸入你的回答…', 'Type your answer…');
   return t('問 AI，例如：去吃茶餐廳', 'Ask AI, e.g. Find a cha chaan teng');
@@ -2039,7 +2070,7 @@ function chatContext() {
 }
 
 function askAI(text) {
-  if (!state.aiConfig) return;
+  if (!aiEnabled()) return;
   if (state.nav) return showToast(t('請先結束導航，再搜尋新路線。', 'End navigation before searching for a new route.'));
   const { stage, wish, suggestions } = state.discovery ?? state.lastSearch ?? {}, context = chatContext(), current = currentTrip();
   const discovery = state.discovery;
@@ -2055,7 +2086,7 @@ function askAI(text) {
 
 function sendChat() {
   const text = state.chat.trim();
-  if (!state.aiConfig || !text || !state.db) return;
+  if (!aiEnabled() || !text || !state.db) return;
   if (state.nav) return showToast(t('請先結束導航，再搜尋新路線。', 'End navigation before searching for a new route.'));
   history.add('chat', text);
   state.chat = '';
@@ -2724,9 +2755,9 @@ async function showExploreAI(view) {
   renderSheet();
   // Keep receiving the usage if the rider leaves the panel before the model finishes.
   const answer = await assistant.explore(view.destination, view.category, exploreLocale())
-    .catch((error) => ({ failed: true, status: error.status }));
+    .catch((error) => ({ failed: true, status: error.status, code: error.code }));
   if (state.explore !== view || view.ai !== ai) return;
-  Object.assign(ai, { busy: false, suggestions: answer.suggestions ?? [], failed: answer.failed, status: answer.status });
+  Object.assign(ai, { busy: false, suggestions: answer.suggestions ?? [], failed: answer.failed, status: answer.status, code: answer.code });
   renderSheet();
 }
 
@@ -3009,7 +3040,7 @@ function explorePreviewStatus(view, item) {
 
 function exploreAISection(view) {
   const ai = view.ai;
-  const disabled = !state.aiConfig;
+  const disabled = !aiEnabled();
   const cards = ai?.suggestions.map((item) => {
     const query = [item.name, item.address, 'Hong Kong'].filter(Boolean).join(' ');
     const maps = new URLSearchParams({ api: '1', query });
@@ -3041,7 +3072,7 @@ function exploreAISection(view) {
     disabled && h('div', { class: 'tiny muted' }, enableAIHint()),
     ai?.open && h('section', { class: 'explore-ai-results', 'aria-busy': String(ai.busy) },
       ai.busy && h('div', { class: 'status', role: 'status' }, h('span', { class: 'spinner' }), t('AI 正在搜尋網頁及整理建議…', 'AI is searching the web and preparing suggestions…')),
-      !ai.busy && !cards.length && h('div', { class: 'notice', role: 'status' }, ai.failed ? aiErrorMessage(ai.status)
+      !ai.busy && !cards.length && h('div', { class: 'notice', role: 'status' }, ai.failed ? aiErrorMessage(ai.status, ai.code)
         : t('暫時找不到有網頁來源支持的建議。', 'No suggestions with usable web sources were found.')),
       cards.length > 0 && h('div', { class: 'tiny muted' },
         t(`找到 ${cards.length} 個有來源的建議 · 搜尋範圍約 1.5 公里`, `${cards.length} suggestions with sources · Search area about 1.5 km`)),
@@ -3137,7 +3168,7 @@ function homeSheet() {
       list,
     ] : [
       h('div', { class: 'section' }, t('試試問 AI', 'Try asking AI')),
-      h('div', { class: 'examples' }, examples.map((text) => h('button', { disabled: !state.aiConfig,
+      h('div', { class: 'examples' }, examples.map((text) => h('button', { disabled: !aiEnabled(),
         onclick: () => { state.chat = text; sendChat(); } }, text))),
     ],
   ];
@@ -3248,7 +3279,7 @@ function renderBottomStatus() {
 const speechLabels = () => ({ 'zh-HK': t('粵語', 'Cantonese'), 'zh-CN': t('普通話', 'Mandarin'), 'en-US': 'English' });
 
 function renderPlanBottom() {
-  const disabled = !state.aiConfig;
+  const disabled = !aiEnabled();
   clear($('bottom'),
     h('div', { id: 'ai-status' }),
     h('div', { id: 'chat-history' }),
@@ -3747,13 +3778,19 @@ function aiSettings() {
     }
   } }, field(t('平台', 'Provider'), provider), field(t('模型', 'Model'), model), custom,
   field('API Key', key), rates, h('div', {}, save), status);
-  const active = current && (AI_PROVIDERS[current.provider]?.name ?? t('自訂平台', 'Custom provider'));
+  const active = current ? AI_PROVIDERS[current.provider]?.name ?? t('自訂平台', 'Custom provider')
+    : state.sharedAI ? t('共用 AI（DeepSeek）', 'Shared AI (DeepSeek)') : null;
   return settingGroup('AI API',
     h('div', { class: 'setting inline' }, h('span', {}, t('狀態', 'Status')),
-      h('span', { class: current ? 'ok' : 'muted' }, current ? active : t('未啟用', 'Disabled'))),
+      h('span', { class: active ? 'ok' : 'muted' }, active ?? t('未啟用', 'Disabled'))),
+    state.sharedAI && h('div', { class: 'setting inline ai-cost-row' },
+      h('span', {}, t('共用 AI 今日剩餘額度（人民幣）', 'Shared AI remaining today (CNY)')),
+      h('strong', { id: 'ai-shared-quota' }, sharedAIQuotaText())),
+    state.sharedAI && h('div', { class: 'tiny muted' },
+      t('同一公網 IP 共用額度，香港時間午夜重置。', 'The allowance is shared by the same public IP and resets at midnight Hong Kong time.')),
     form,
     current && h('button', { class: 'link', onclick: () => setAIConfig(null) }, t('移除 API Key', 'Remove API key')),
-    h('div', { class: 'setting inline ai-cost-row' }, h('span', {}, t('今日 AI 費用', 'Today’s AI cost')),
+    h('div', { class: 'setting inline ai-cost-row' }, h('span', {}, t('個人 API 今日費用', 'Today’s personal API cost')),
       h('strong', { id: 'ai-cost' }, aiCostText())),
     h('div', { class: 'tiny muted' }, t('按香港時間統計此瀏覽器在本站的用量，金額可能為估算。', 'Totals cover this browser’s usage on this site by Hong Kong date. Amounts may be estimates.')),
     h('div', { class: 'tiny muted' }, t('API Key 儲存在此瀏覽器，使用時經本站轉送至你選擇的平台。', 'Your browser stores the API key, and this site forwards it to your chosen provider when needed.')));
@@ -3830,8 +3867,8 @@ function settingsSheet() {
         h('a', { class: 'link', href: 'https://github.com/kevinwentao07-zwt', target: '_blank', rel: 'noopener' }, 'GitHub @kevinwentao07-zwt')),
       aboutItem(t('安裝到手機', 'Install on your phone'), t('iPhone：在 Safari 按分享，再選「加入主畫面」。Android：在 Chrome 選單按「安裝應用程式」。', 'iPhone: in Safari, tap Share, then Add to Home Screen. Android: in the Chrome menu, tap Install app.')),
       aboutItem(t('私隱', 'Privacy'), t(
-        '此網站不收集個人資料。收藏及搜尋記錄只保存在你的瀏覽器。到站查詢直接連到各營辦商。使用「附近」找地點時，你的座標會經本站伺服器傳送給 Google，或在額度用完時傳送給 OpenStreetMap 的 Photon 服務，用來搜尋你身邊 5 公里內的地點。AI 請求由本站伺服器轉送至你設定的 AI 平台，店舖搜尋會轉送至 Google。本站伺服器不會保存 API Key 或請求內容。規劃公共交通路線時，起終點座標及所選時間會經本站伺服器傳送給 Transitous 或 Google。Google 亦會收到步行路段兩端的座標。Google 地圖會由你的瀏覽器直接載入，並受 Google 私隱政策約束。',
-        'This site collects no personal data. Saved stops and history stay in your browser. Arrivals come straight from the operators. When finding places nearby, your coordinates go through this site\'s server to Google, or to OpenStreetMap\'s Photon service once the allowance is used up, to search within 5 km of you. This site forwards AI requests to the provider you configure and shop searches to Google. The server does not store your AI key or request content. For public transport directions, the start and end coordinates and selected time go through this site\'s server to Transitous or Google. Google also receives the two ends of walking segments. Google Maps loads straight into your browser under Google\'s privacy policy.')),
+        '收藏及搜尋記錄只保存在你的瀏覽器。到站查詢直接連到各營辦商。使用「附近」找地點時，你的座標會經本站伺服器傳送給 Google，或在額度用完時傳送給 OpenStreetMap 的 Photon 服務，用來搜尋你身邊 5 公里內的地點。AI 請求由本站轉送至共用的 DeepSeek 或你選擇的 AI 平台。本站保存經雜湊處理的 IP 識別碼及共用 AI 用量以執行每日額度。個人 API Key 及 AI 請求內容不會保存於伺服器。店舖搜尋會轉送至 Google。規劃公共交通路線時，起終點座標及所選時間會經本站伺服器傳送給 Transitous 或 Google。Google 亦會收到步行路段兩端的座標。Google 地圖會由你的瀏覽器直接載入，並受 Google 私隱政策約束。',
+        'Saved stops and history stay in your browser. Arrivals come straight from the operators. When finding places nearby, your coordinates go through this site\'s server to Google, or to OpenStreetMap\'s Photon service once the allowance is used up, to search within 5 km of you. The server forwards AI requests to the shared DeepSeek service or your chosen AI provider. It stores a hashed IP identifier and shared AI usage to enforce the daily allowance. It does not store personal API keys or AI request content. Shop searches go to Google. For public transport directions, the start and end coordinates and selected time go through this site\'s server to Transitous or Google. Google also receives the two ends of walking segments. Google Maps loads straight into your browser under Google\'s privacy policy.')),
       aboutItem(t('資料來源', 'Data sources'), t('路線資料來自 hkbus.app；到站時間來自各營辦商；公共交通路線由 Transitous、Google 地圖或內置演算法規劃；地圖、地點、步行路線及店舖來自 Google，額度用完後改用 OpenFreeMap、OpenStreetMap 及政府地理資訊。', 'Route data from hkbus.app; arrivals from the operators; public transport routes from Transitous, Google Maps or the built-in planner; maps, places, walking routes and shops from Google, and after the allowance, OpenFreeMap, OpenStreetMap and Government GIS.')),
       aboutItem(t('探索目的地附近', 'Explore nearby'), t('開啟探索後，目的地座標會用於 Google 地圖或 OpenStreetMap 的 Photon 地點搜尋，目的地名稱會用於維基導遊或 Brave Search 的網頁搜尋。點選 AI 建議時，本站使用網頁搜尋結果及你選擇的模型整理建議。', 'Opening Explore uses the destination coordinates to find places through Google Maps or OpenStreetMap Photon. It uses the destination name to search Wikivoyage or Brave Search for web sources. AI suggestions combine web search results with the model you select.')),
       h('a', { class: 'small link', href: 'https://data.gov.hk/en-data/dataset/mtr-data-routes-fares-barrier-free-facilities', target: '_blank', rel: 'noopener' },
@@ -4261,7 +4298,10 @@ window.addEventListener('storage', (event) => {
 });
 setInterval(() => {
   if (state.tab === 'saved') renderSheet();
-  if (state.tab === 'settings') renderAICost();
+  if (state.tab === 'settings') {
+    renderAICost();
+    if (state.sharedAI) refreshSharedAI();
+  }
 }, 30_000);
 if ('serviceWorker' in navigator) {
   // A page left open would otherwise keep running the old release, so a new one reloads it.

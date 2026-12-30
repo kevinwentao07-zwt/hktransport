@@ -265,19 +265,23 @@ export function aiCharge(config, usage) {
   return null;
 }
 
-async function requestAI(path, config, body, timeout, onUsage, onUnauthorized) {
-  const { key, provider, model, baseUrl, protocol } = config;
+async function requestAI(path, config, body, timeout, onUsage, onUnauthorized, onSharedUsage) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (config) {
+    const { key, provider, model, baseUrl, protocol } = config;
+    headers.Authorization = `Bearer ${key}`;
+    body = { ...body, ai: { provider, model, baseUrl, protocol } };
+  }
   const response = await fetch(path, {
-    method: 'POST', redirect: 'error',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-    body: JSON.stringify({ ...body, ai: { provider, model, baseUrl, protocol } }),
+    method: 'POST', redirect: 'error', headers, body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeout),
   });
   const json = await response.json().catch(() => null);
   if (json?.usage) onUsage?.(aiCharge(config, json.usage));
   if (Number.isFinite(json?.costCny)) onUsage?.({ amount: json.costCny, currency: 'CNY' });
+  if (json?.sharedAI) onSharedUsage?.(json.sharedAI);
   if (response.status === 401) onUnauthorized?.();
-  if (!response.ok || !json) throw Object.assign(new Error('AI request failed'), { status: response.status });
+  if (!response.ok || !json) throw Object.assign(new Error('AI request failed'), { status: response.status, code: json?.code });
   return json;
 }
 
@@ -286,18 +290,26 @@ export async function verifyAIKey(config, onUsage) {
   if (response.verified !== true) throw new Error('AI configuration could not be verified');
 }
 
-export function personalAI(config, onUsage, onUnauthorized) {
+function transportAI(config, onUsage, onUnauthorized, onSharedUsage) {
   const complete = async (task, message, timeout = 60_000) => {
-    const json = await requestAI('api/ai', config, { task, message }, timeout, onUsage, onUnauthorized);
+    const json = await requestAI('api/ai', config, { task, message }, timeout, onUsage, onUnauthorized, onSharedUsage);
     return json.reply;
   };
   return {
     ...assistant(complete),
     explore(destination, category, locale) {
       return requestAI('api/explore/ai', config, { area: destination.name.slice(0, 100), category, locale },
-        60_000, onUsage, onUnauthorized);
+        60_000, onUsage, onUnauthorized, onSharedUsage);
     },
   };
+}
+
+export function personalAI(config, onUsage, onUnauthorized) {
+  return transportAI(config, onUsage, onUnauthorized);
+}
+
+export function sharedAI(onUsage) {
+  return transportAI(null, null, null, onUsage);
 }
 
 function assistant(complete) {

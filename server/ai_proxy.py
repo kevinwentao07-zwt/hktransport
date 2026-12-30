@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forwards the web app's AI tasks to the visitor's configured provider.
+"""Forwards the app's AI tasks to the shared provider or the visitor's own provider.
 
 The proxy supplies the app prompts and returns estimated cost from the reported usage.
 Neither the key nor the visitor's messages are logged or stored by the proxy.
@@ -8,6 +8,7 @@ It also holds Google use under the free allowance. Each map and place search is 
 disk, and at the limit the site quietly goes back to its free map and search.
 """
 import csv
+import hmac
 import html
 import http.client
 import ipaddress
@@ -17,12 +18,14 @@ import math
 import os
 import re
 import socket
+import sqlite3
 import ssl
 import sys
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
@@ -85,15 +88,104 @@ class Budget:
             return True
 
 
-# Peak CNY rates per million tokens: https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
-PRICE_CACHED, PRICE_INPUT, PRICE_OUTPUT = 0.04, 2, 8
+# Peak rates as integer units per token: https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
+AI_UNITS_PER_CNY = 100_000_000
+PRICE_CACHED, PRICE_INPUT, PRICE_OUTPUT = 4, 200, 800
+AI_VISITOR_LIMIT = AI_UNITS_PER_CNY
+AI_SITE_LIMIT = int(os.environ.get('AI_SITE_DAILY_CNY', '10')) * AI_UNITS_PER_CNY
+AI_INPUT_OVERHEAD = 1024
+AI_EXPLORE_TOKENS = 3000
+# DeepSeek's standalone text search costs CNY 0.005 per non-empty response.
+AI_SEARCH_PRICE = AI_UNITS_PER_CNY // 200
+shared_ai_slots = threading.BoundedSemaphore(8)
 
 
 def cost_of(usage):
     """An estimate in yuan, using the peak rate before discounts or credits."""
     cached = usage.get('prompt_cache_hit_tokens', 0)
     fresh = usage.get('prompt_cache_miss_tokens', usage.get('prompt_tokens', 0) - cached)
-    return (cached * PRICE_CACHED + fresh * PRICE_INPUT + usage.get('completion_tokens', 0) * PRICE_OUTPUT) / 1_000_000
+    return (cached * PRICE_CACHED + fresh * PRICE_INPUT + usage.get('completion_tokens', 0) * PRICE_OUTPUT) / AI_UNITS_PER_CNY
+
+
+def shared_key():
+    return os.environ.get('DEEPSEEK_API_KEY', '').strip()
+
+
+def shared_visitor(address, key):
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address):
+        ip = ip.ipv4_mapped or ipaddress.ip_network((ip, 64), strict=False).network_address
+    return hmac.digest(key.encode(), ip.packed, 'sha256').hex()
+
+
+def shared_cost(usage, reserved):
+    inputs, outputs = usage.get('prompt_tokens'), usage.get('completion_tokens')
+    if any(type(count) is not int or count < 0 for count in (inputs, outputs)):
+        return reserved
+    cached = usage.get('prompt_cache_hit_tokens', 0)
+    if type(cached) is not int or not 0 <= cached <= inputs:
+        cached = 0
+    return cached * PRICE_CACHED + (inputs - cached) * PRICE_INPUT + outputs * PRICE_OUTPUT
+
+
+class SharedAILimit(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+class SharedAISpending:
+    """Durable reservations keep concurrent calls and restarts within the daily allowance."""
+
+    def __init__(self, path, site_limit=AI_SITE_LIMIT, clock=time.time):
+        self.path, self.site_limit, self.clock = path, site_limit, clock
+
+    def day(self):
+        return int((self.clock() + 8 * 3600) // 86400)
+
+    @contextmanager
+    def connection(self):
+        db = sqlite3.connect(self.path)
+        try:
+            with db:
+                db.execute('CREATE TABLE IF NOT EXISTS spending (day INTEGER, visitor TEXT, '
+                           'amount INTEGER NOT NULL, PRIMARY KEY (day, visitor))')
+                yield db
+        finally:
+            db.close()
+
+    def remaining(self, db, day, visitor):
+        amounts = dict(db.execute('SELECT visitor, amount FROM spending WHERE day = ? AND visitor IN (?, ?)',
+                                  (day, '', visitor)))
+        return AI_VISITOR_LIMIT - amounts.get(visitor, 0), self.site_limit - amounts.get('', 0)
+
+    def status(self, visitor):
+        with self.connection() as db:
+            remaining, site = self.remaining(db, self.day(), visitor)
+        return {'remainingCny': max(0, remaining) / AI_UNITS_PER_CNY,
+                'limitCny': AI_VISITOR_LIMIT / AI_UNITS_PER_CNY, 'siteAvailable': site > 0}
+
+    def reserve(self, visitor, amount):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            day = self.day()
+            remaining, site = self.remaining(db, day, visitor)
+            if remaining < amount:
+                raise SharedAILimit('shared_daily_limit')
+            if site < amount:
+                raise SharedAILimit('shared_site_limit')
+            db.execute('DELETE FROM spending WHERE day < ?', (day - 1,))
+            db.executemany('INSERT INTO spending VALUES (?, ?, ?) '
+                           'ON CONFLICT (day, visitor) DO UPDATE SET amount = amount + excluded.amount',
+                           ((day, visitor, amount), (day, '', amount)))
+        return day
+
+    def settle(self, day, visitor, adjustment):
+        with self.connection() as db:
+            db.execute('UPDATE spending SET amount = amount + ? WHERE day = ? AND visitor IN (?, ?)',
+                       (adjustment, day, '', visitor))
+
+
+shared_spending = SharedAISpending(Path(os.environ.get('STATE_DIRECTORY', tempfile.gettempdir())) / 'ai-spending.sqlite3')
 
 
 # Free each month: 10,000 map loads, 5,000 searches, 1,000 searches with shop details, 10,000 walking
@@ -150,10 +242,10 @@ def deepseek_completion(key, payload, timeout=55):
         return json.load(response)
 
 
-def ask_deepseek(key, system, message):
+def ask_deepseek(key, system, message, max_tokens=MAX_TOKENS):
     """Returns the answer and its token use. Errors carry no upstream text, which could quote the key."""
     reply = deepseek_completion(key, {
-        'model': MODEL, 'temperature': 0.2, 'max_tokens': MAX_TOKENS, 'stream': False,
+        'model': MODEL, 'temperature': 0.2, 'max_tokens': max_tokens, 'stream': False,
         'thinking': {'type': 'disabled'},
         'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': message}],
     })
@@ -475,12 +567,27 @@ def ask_explore_ai(key, area, category, language):
     return items[:AI_EXPLORE_LIMIT], cost
 
 
-def ask_provider_explore(service, key, area, category, language):
-    search_language = 'en' if language == 'en' else 'zh-HK'
-    try:
-        evidence = explore_web(area, category, search_language, with_evidence=True)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        evidence = []
+def shared_explore_search(key, area, category, language):
+    region = 'Hong Kong' if language == 'en' else '香港'
+    topic = EXPLORE_TYPES[category][1 if language == 'en' else 2]
+    service = ('deepseek', MODEL, *AI_SERVICES['deepseek'])
+    reply = provider_request(service, key, 'v1/tools/search', {
+        'query': f'{region} {area[:90]} {topic}', 'count': 10,
+    }, timeout=10)
+    rows = reply['results']
+    evidence = [{'url': row['url'], 'title': row['title'][:160],
+                 'snippet': (row.get('summary') or row.get('snippet') or '')[:450]}
+                for row in rows[:10] if len(row['url']) <= 2048]
+    return evidence, AI_SEARCH_PRICE if rows else 0
+
+
+def ask_provider_explore(complete, area, category, language, evidence=None):
+    if evidence is None:
+        search_language = 'en' if language == 'en' else 'zh-HK'
+        try:
+            evidence = explore_web(area, category, search_language, with_evidence=True)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            evidence = []
     if not evidence:
         return [], None
     prompt = AI_EXPLORE_PROMPT.replace(
@@ -490,7 +597,7 @@ def ask_provider_explore(service, key, area, category, language):
     message = json.dumps({'destination': area, 'region': 'Hong Kong', 'category': category,
                           'language': AI_EXPLORE_LANGUAGES[language], 'number_requested': AI_EXPLORE_LIMIT,
                           'web_search_evidence': evidence}, ensure_ascii=False)
-    content, usage = provider_completion(service, key, prompt, message, 3000)
+    content, usage = complete(prompt, message, AI_EXPLORE_TOKENS)
     return sourced_explore_suggestions({'content': content}, evidence), usage
 
 
@@ -810,6 +917,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path, _, query = self.path.partition('?')
+        if path == '/api/ai/usage':
+            return self.send(200, {'sharedAI': self.shared_status()})
         if path == '/api/fares':
             profiles = urllib.parse.parse_qs(query, keep_blank_values=True).get('profile', ['adult'])
             if len(profiles) != 1 or profiles[0] not in RAIL_FARE_COLUMNS:
@@ -830,6 +939,8 @@ class Handler(BaseHTTPRequestHandler):
         # This key opens nothing else, which keeps it from being a way around the limit above.
         if embed_key() and places_key() and is_page:
             body.update(embedKey=embed_key(), places=True)
+        if (shared := self.shared_status()) is not None:
+            body['sharedAI'] = shared
         self.send(200, body)
 
     def read_json(self):
@@ -896,6 +1007,66 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return match[1]
 
+    def shared_status(self):
+        if key := shared_key():
+            try:
+                return shared_spending.status(shared_visitor(self.visitor(), key))
+            except (ValueError, sqlite3.Error):
+                print('Shared AI quota unavailable', file=sys.stderr, flush=True)
+        return None
+
+    def shared_ai(self, key, run, field):
+        if not shared_ai_slots.acquire(blocking=False):
+            return self.send(503, {'error': '共用 AI 繁忙，請稍後再試。'})
+        try:
+            visitor = shared_visitor(self.visitor(), key)
+            status = shared_spending.status(visitor)
+            if status['remainingCny'] == 0:
+                raise SharedAILimit('shared_daily_limit')
+            if not status['siteAvailable']:
+                raise SharedAILimit('shared_site_limit')
+
+            def bill(reserved, operation):
+                day = shared_spending.reserve(visitor, reserved)
+                try:
+                    result, charged = operation()
+                except urllib.error.HTTPError as error:
+                    if error.code in (400, 401, 402, 403, 404, 422, 429):
+                        shared_spending.settle(day, visitor, -reserved)
+                    raise
+                # Keep the reservation if the upstream outcome or its usage is unknown.
+                shared_spending.settle(day, visitor, charged - reserved)
+                return result
+
+            def complete(system, message, max_tokens=MAX_TOKENS):
+                # Plain text tokenization uses at most one token per UTF-8 byte.
+                # Allow for the model's chat framing and reserve all possible output tokens.
+                input_bound = len(system.encode()) + len(message.encode()) + AI_INPUT_OVERHEAD
+                reserved = input_bound * PRICE_INPUT + max_tokens * PRICE_OUTPUT
+
+                def completion():
+                    answer, usage = ask_deepseek(key, system, message, max_tokens)
+                    return (answer, None), shared_cost(usage, reserved)
+
+                return bill(reserved, completion)
+
+            answer = run(complete, bill)
+            meter = {'sharedAI': shared_spending.status(visitor)}
+            if field == 'reply' and (not isinstance(answer, str) or not is_app_reply(answer)):
+                return self.send(502, {'error': 'AI reply unavailable', **meter})
+            return self.send(200, {field: answer, **meter})
+        except SharedAILimit as error:
+            message = ('共用 AI 今日額度不足，香港時間午夜重置。' if error.code == 'shared_daily_limit'
+                       else '全站共用 AI 今日額度不足，香港時間午夜重置。')
+            return self.send(429, {'error': message, 'code': error.code, 'sharedAI': self.shared_status()})
+        except (sqlite3.Error, OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            print(f'Shared AI request failed: {type(error).__name__}', file=sys.stderr, flush=True)
+            return self.send(502, {'error': '暫時未能取得共用 AI 回覆。', 'sharedAI': self.shared_status()})
+        finally:
+            shared_ai_slots.release()
+
     def ai_error(self, error):
         if isinstance(error, InvalidAIEndpoint):
             return self.send(400, {'error': 'Invalid AI configuration'})
@@ -919,6 +1090,12 @@ class Handler(BaseHTTPRequestHandler):
         if (not isinstance(area, str) or not 0 < len(area.strip()) <= 100 or category not in ('food', 'sights')
                 or not isinstance(language, str) or language not in AI_EXPLORE_LANGUAGES):
             return self.send(400, {'error': 'Bad request'})
+        if 'Authorization' not in self.headers and 'ai' not in body and (key := shared_key()):
+            def run(complete, bill):
+                evidence = bill(AI_SEARCH_PRICE, lambda: shared_explore_search(key, area.strip(), category, language))
+                return ask_provider_explore(complete, area.strip(), category, language, evidence)[0]
+
+            return self.shared_ai(key, run, 'suggestions')
         key = self.personal_key()
         if key is None:
             return
@@ -927,7 +1104,10 @@ class Handler(BaseHTTPRequestHandler):
             if service[:2] == ('deepseek', MODEL):
                 suggestions, cost = ask_explore_ai(key, area.strip(), category, language)
                 return self.send(200, {'suggestions': suggestions, 'costCny': cost})
-            suggestions, usage = ask_provider_explore(service, key, area.strip(), category, language)
+            suggestions, usage = ask_provider_explore(
+                lambda system, message, max_tokens: provider_completion(service, key, system, message, max_tokens),
+                area.strip(), category, language,
+            )
         except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             return self.ai_error(error)
         return self.send(200, {'suggestions': suggestions, 'usage': usage})
@@ -1050,6 +1230,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {'error': 'Bad request'})
         if not isinstance(message, str) or not message.strip() or len(message) > MAX_MESSAGE:
             return self.send(400, {'error': 'Bad request'})
+        if 'Authorization' not in self.headers and 'ai' not in body and (key := shared_key()):
+            return self.shared_ai(key, lambda complete, _: complete(system, message)[0], 'reply')
         key = self.personal_key()
         if key is None:
             return
